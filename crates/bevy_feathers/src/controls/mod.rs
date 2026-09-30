@@ -17,6 +17,7 @@ mod radio;
 mod scrollbar;
 mod select;
 mod slider;
+mod split_pane;
 mod text_input;
 mod toggle_switch;
 mod virtual_keyboard;
@@ -38,6 +39,7 @@ pub use radio::*;
 pub use scrollbar::*;
 pub use select::*;
 pub use slider::*;
+pub use split_pane::*;
 pub use text_input::*;
 pub use toggle_switch::*;
 pub use virtual_keyboard::*;
@@ -68,6 +70,7 @@ impl PluginGroup for ControlsPlugin {
             .add(ScrollbarPlugin)
             .add(SelectPlugin)
             .add(SliderPlugin)
+            .add(SplitPanePlugin)
             .add(TextInputPlugin)
             .add(ToggleSwitchPlugin)
     }
