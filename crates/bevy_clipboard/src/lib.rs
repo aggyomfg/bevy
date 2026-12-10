@@ -189,6 +189,7 @@ fn try_imagedata_from_image(image: &Image) -> Result<arboard::ImageData<'_>, Cli
 /// or otherwise sharing it across threads, as this could lead to multiple instances attempting to access the clipboard simultaneously and causing a deadlock.
 #[derive(Resource)]
 pub struct Clipboard {
+    in_memory: Option<String>,
     #[cfg(all(any(unix, windows), feature = "system_clipboard"))]
     system_clipboard: Option<arboard::Clipboard>,
     // Unfortunately, this cannot be simplified to `not(any(feature = "system_clipboard", target_arch = "wasm32"))`.
@@ -214,6 +215,7 @@ pub struct Clipboard {
 impl Default for Clipboard {
     fn default() -> Self {
         Self {
+            in_memory: None,
             #[cfg(all(any(unix, windows), feature = "system_clipboard"))]
             system_clipboard: arboard::Clipboard::new().ok(),
             #[cfg(not(any(
@@ -226,10 +228,27 @@ impl Default for Clipboard {
 }
 
 impl Clipboard {
+    /// Creates an isolated text buffer without accessing the operating system clipboard.
+    pub fn in_memory() -> Self {
+        Self {
+            in_memory: Some(String::new()),
+            #[cfg(all(any(unix, windows), feature = "system_clipboard"))]
+            system_clipboard: None,
+            #[cfg(not(any(
+                all(any(windows, unix), feature = "system_clipboard"),
+                target_arch = "wasm32"
+            )))]
+            text: String::new(),
+        }
+    }
+
     /// Fetches UTF-8 text from the clipboard and returns it via a `ClipboardRead`.
     ///
     /// On Windows and Unix `ClipboardRead`s are completed instantly, on wasm32 the result is fetched asynchronously.
     pub fn fetch_text(&mut self) -> ClipboardRead {
+        if let Some(text) = &self.in_memory {
+            return ClipboardRead::Ready(Ok(text.clone()));
+        }
         #[cfg(all(any(unix, windows), feature = "system_clipboard"))]
         {
             ClipboardRead::Ready(
@@ -297,6 +316,10 @@ impl Clipboard {
     ///
     /// Returns error if `text` failed to be stored on the clipboard.
     pub fn set_text<'a, T: Into<Cow<'a, str>>>(&mut self, text: T) -> Result<(), ClipboardError> {
+        if let Some(buffer) = &mut self.in_memory {
+            *buffer = text.into().into_owned();
+            return Ok(());
+        }
         #[cfg(all(any(unix, windows), feature = "system_clipboard"))]
         {
             self.system_clipboard
