@@ -1,16 +1,17 @@
 //! This module contains the systems that update the stored UI nodes stack
 
 use crate::{
+    GlobalZIndex, Node, ZIndex,
     experimental::{UiChildren, UiRootNodes},
-    GlobalZIndex, ZIndex,
 };
 use bevy_derive::{Deref, DerefMut};
+use bevy_ecs::system::SystemParam;
 use bevy_ecs::{
     entity::{EntityHashMap, EntityHashSet},
     prelude::*,
 };
-use bevy_reflect::std_traits::ReflectDefault;
 use bevy_reflect::Reflect;
+use bevy_reflect::std_traits::ReflectDefault;
 use core::ops::Range;
 
 /// The order of the node in the UI layout.
@@ -44,6 +45,33 @@ pub(crate) struct StackRoot {
     previous_index: usize,
 }
 
+#[derive(SystemParam)]
+pub struct StackChanges<'w, 's> {
+    changed: Query<
+        'w,
+        's,
+        (),
+        Or<(
+            Added<Node>,
+            Changed<Children>,
+            Changed<ChildOf>,
+            Changed<ZIndex>,
+            Changed<GlobalZIndex>,
+            Changed<ComputedStackIndex>,
+        )>,
+    >,
+    nodes: RemovedComponents<'w, 's, Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    parents: RemovedComponents<'w, 's, ChildOf>,
+    z: RemovedComponents<'w, 's, ZIndex>,
+    global_z: RemovedComponents<'w, 's, GlobalZIndex>,
+    indices: RemovedComponents<'w, 's, ComputedStackIndex>,
+    #[cfg(feature = "ghost_nodes")]
+    ghosts: Query<'w, 's, (), Added<crate::experimental::GhostNode>>,
+    #[cfg(feature = "ghost_nodes")]
+    removed_ghosts: RemovedComponents<'w, 's, crate::experimental::GhostNode>,
+}
+
 /// Generates the render stack for UI nodes.
 ///
 /// Create a list of `StackRoot`s from parentless entities and entities with a `GlobalZIndex` component.
@@ -63,8 +91,30 @@ pub fn ui_stack_system(
     >,
     ui_children: UiChildren,
     zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
-    mut update_query: Query<&mut ComputedStackIndex>,
+    mut index: ParamSet<(StackChanges, Query<&mut ComputedStackIndex>)>,
 ) {
+    let mut changes = index.p0();
+    let dirty = ui_stack.is_changed()
+        || !changes.changed.is_empty()
+        || !changes.nodes.is_empty()
+        || !changes.children.is_empty()
+        || !changes.parents.is_empty()
+        || !changes.z.is_empty()
+        || !changes.global_z.is_empty()
+        || !changes.indices.is_empty();
+    #[cfg(feature = "ghost_nodes")]
+    let dirty = dirty || !changes.ghosts.is_empty() || !changes.removed_ghosts.is_empty();
+    if !dirty {
+        return;
+    }
+    changes.nodes.clear();
+    changes.children.clear();
+    changes.parents.clear();
+    changes.z.clear();
+    changes.global_z.clear();
+    changes.indices.clear();
+    #[cfg(feature = "ghost_nodes")]
+    changes.removed_ghosts.clear();
     stack_root_order.clear();
     for (order, partition) in ui_stack.partition.iter().enumerate() {
         stack_root_order.insert(ui_stack.uinodes[partition.start], order);
@@ -127,6 +177,7 @@ pub fn ui_stack_system(
         ui_stack.partition.push(start..end);
     }
 
+    let mut update_query = index.p1();
     for (i, entity) in ui_stack.uinodes.iter().enumerate() {
         if let Ok(mut stack_index) = update_query.get_mut(*entity) {
             stack_index.set_if_neq(ComputedStackIndex(i as u32));

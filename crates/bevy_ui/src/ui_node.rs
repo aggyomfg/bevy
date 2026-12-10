@@ -1,15 +1,15 @@
 use crate::{
-    ui_transform::{UiGlobalTransform, UiTransform},
     ComputedStackIndex, ContentSize, CornerRadius, FocusPolicy, UiRect, Val,
+    ui_transform::{UiGlobalTransform, UiTransform},
 };
-use bevy_camera::{visibility::Visibility, Camera, RenderTarget};
+use bevy_camera::{Camera, RenderTarget, visibility::Visibility};
 use bevy_color::{Alpha, Color};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_math::{Affine2, BVec2, Rect, UVec2, Vec2, Vec4, Vec4Swizzles};
 use bevy_reflect::prelude::*;
 use bevy_sprite::BorderRect;
-use bevy_text::{EmSize, RemSize, DEFAULT_REM_SIZE_PX};
+use bevy_text::{DEFAULT_REM_SIZE_PX, EmSize, RemSize};
 use bevy_utils::once;
 use bevy_window::{PrimaryWindow, WindowRef};
 use core::num::NonZero;
@@ -2831,6 +2831,37 @@ impl CalculatedClip {
     #[inline]
     pub fn push_rect(&mut self, rect: Rect, world_to_clip_local: Affine2) {
         if let Self::Rects(rects) = self {
+            // Axis-aligned ancestors share screen axes even when they have different local origins.
+            let axes = world_to_clip_local.matrix2;
+            if axes.x_axis.y == 0.
+                && axes.y_axis.x == 0.
+                && axes.x_axis.x > 0.
+                && axes.y_axis.y > 0.
+            {
+                let scale = Vec2::new(axes.x_axis.x, axes.y_axis.y);
+                let origin = world_to_clip_local.translation;
+                let mut screen = Rect {
+                    min: (rect.min - origin) / scale,
+                    max: (rect.max - origin) / scale,
+                };
+                if let Some(last) = rects.last_mut()
+                    && last.world_to_clip_local == Affine2::IDENTITY
+                {
+                    screen.min = screen.min.max(last.rect.min);
+                    screen.max = screen.max.min(last.rect.max);
+                    if screen.min.cmpgt(screen.max).any() {
+                        *self = Self::FullyClipped;
+                    } else {
+                        last.rect = screen;
+                    }
+                } else {
+                    rects.push(CalculatedClipRect {
+                        rect: screen,
+                        world_to_clip_local: Affine2::IDENTITY,
+                    });
+                }
+                return;
+            }
             rects.push(CalculatedClipRect {
                 rect,
                 world_to_clip_local,

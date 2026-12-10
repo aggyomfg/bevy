@@ -14,7 +14,7 @@ use bevy_ecs::{
 use bevy_math::{UVec2, Vec2};
 use bevy_utils::default;
 
-use crate::{layout::convert, LayoutContext, Measure, MeasureArgs, Node, NodeMeasure};
+use crate::{LayoutContext, Measure, MeasureArgs, Node, NodeMeasure, layout::convert};
 use bevy_text::FontCx;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -69,6 +69,8 @@ pub struct UiSurface {
     pub root_entity_to_viewport_node: EntityHashMap<NodeId>,
     pub(super) entity_to_taffy: EntityHashMap<LayoutNode>,
     pub(super) taffy: UiTree<NodeMeasure>,
+    pub(super) parent_geometry: EntityHashMap<super::ParentGeometry>,
+    pub(super) dirty_geometry: Vec<Entity>,
     taffy_children_scratch: Vec<NodeId>,
     #[cfg(feature = "ghost_nodes")]
     pub(super) dirty_ghost_children_scratch: EntityHashSet,
@@ -102,6 +104,8 @@ impl Default for UiSurface {
         Self {
             root_entity_to_viewport_node: Default::default(),
             entity_to_taffy: Default::default(),
+            parent_geometry: Default::default(),
+            dirty_geometry: Vec::new(),
             taffy,
             taffy_children_scratch: Vec::new(),
             #[cfg(feature = "ghost_nodes")]
@@ -119,21 +123,24 @@ impl UiSurface {
         entity: Entity,
         node: &Node,
         mut new_node_context: Option<NodeMeasure>,
-    ) {
+    ) -> bool {
         let taffy = &mut self.taffy;
 
         match self.entity_to_taffy.entry(entity) {
             Entry::Occupied(entry) => {
                 let taffy_node = *entry.get();
-                if new_node_context.is_some() {
+                let measured = new_node_context.is_some();
+                if measured {
                     taffy
                         .set_node_context(taffy_node.id, new_node_context)
                         .unwrap();
                 }
 
-                taffy
-                    .set_style(taffy_node.id, convert::from_node(node, layout_context))
-                    .unwrap();
+                let style = convert::from_node(node, layout_context);
+                if taffy.style(taffy_node.id).ok() == Some(&style) {
+                    return measured;
+                }
+                taffy.set_style(taffy_node.id, style).unwrap();
             }
             Entry::Vacant(entry) => {
                 let taffy_node = if let Some(measure) = new_node_context.take() {
@@ -144,6 +151,7 @@ impl UiSurface {
                 entry.insert(taffy_node.unwrap().into());
             }
         }
+        true
     }
 
     /// Update the `MeasureFunc` of the taffy node corresponding to the given [`Entity`] if the node exists.
@@ -496,9 +504,11 @@ mod tests {
         let mut content_size = ContentSize::default();
         content_size.set(NodeMeasure::Fixed(FixedMeasure { size: Vec2::ONE }));
         let measure_func = content_size.measure.take().unwrap();
-        assert!(ui_surface
-            .update_node_context(root_node_entity, measure_func)
-            .is_some());
+        assert!(
+            ui_surface
+                .update_node_context(root_node_entity, measure_func)
+                .is_some()
+        );
     }
 
     #[test]

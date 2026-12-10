@@ -1,36 +1,109 @@
 use crate::{
+    CalculatedClip, ComputedNode, Display, FixedNode, Node, OverrideClip,
     experimental::{UiChildren, UiRootNodes},
     ui_transform::UiGlobalTransform,
-    CalculatedClip, ComputedNode, Display, FixedNode, Node, OverrideClip,
 };
-use bevy_ecs::{
-    entity::Entity,
-    query::Has,
-    system::{Commands, Query},
-};
+use bevy_ecs::{entity::EntityHashMap, prelude::*, system::SystemParam};
+
+#[derive(SystemParam)]
+pub struct ClipChanges<'w, 's> {
+    dirty: Query<
+        'w,
+        's,
+        Entity,
+        (
+            With<Node>,
+            Or<(
+                Changed<Node>,
+                Changed<ComputedNode>,
+                Changed<UiGlobalTransform>,
+                Added<FixedNode>,
+                Added<OverrideClip>,
+                Changed<CalculatedClip>,
+            )>,
+        ),
+    >,
+    hierarchy: Query<'w, 's, (), Or<(Added<Node>, Changed<Children>, Changed<ChildOf>)>>,
+    removed_nodes: RemovedComponents<'w, 's, Node>,
+    removed_children: RemovedComponents<'w, 's, Children>,
+    detached: RemovedComponents<'w, 's, ChildOf>,
+    removed_fixed: RemovedComponents<'w, 's, FixedNode>,
+    removed_override: RemovedComponents<'w, 's, OverrideClip>,
+    removed_clip: RemovedComponents<'w, 's, CalculatedClip>,
+    #[cfg(feature = "ghost_nodes")]
+    ghosts: Query<'w, 's, (), Added<crate::experimental::GhostNode>>,
+    #[cfg(feature = "ghost_nodes")]
+    removed_ghosts: RemovedComponents<'w, 's, crate::experimental::GhostNode>,
+}
 
 /// Updates clipping for all nodes
 pub fn update_clipping_system(
     mut commands: Commands,
     root_nodes: UiRootNodes,
-    mut node_query: Query<(
-        &Node,
-        &ComputedNode,
-        &UiGlobalTransform,
-        Option<&mut CalculatedClip>,
-        Has<OverrideClip>,
-        Has<FixedNode>,
+    mut nodes: ParamSet<(
+        ClipChanges,
+        Query<(
+            &Node,
+            &ComputedNode,
+            &UiGlobalTransform,
+            Option<&mut CalculatedClip>,
+            Has<OverrideClip>,
+            Has<FixedNode>,
+        )>,
     )>,
     ui_children: UiChildren,
+    mut child_clips: Local<EntityHashMap<Option<CalculatedClip>>>,
+    mut dirty: Local<Vec<Entity>>,
 ) {
-    for root_node in root_nodes.iter() {
-        update_clipping(
-            &mut commands,
-            &ui_children,
-            &mut node_query,
-            root_node,
-            None,
-        );
+    let mut changes = nodes.p0();
+    let hierarchy = !changes.hierarchy.is_empty()
+        || !changes.removed_nodes.is_empty()
+        || !changes.removed_children.is_empty()
+        || !changes.detached.is_empty();
+    #[cfg(feature = "ghost_nodes")]
+    let hierarchy = hierarchy || !changes.ghosts.is_empty() || !changes.removed_ghosts.is_empty();
+    changes.removed_nodes.clear();
+    changes.removed_children.clear();
+    changes.detached.clear();
+    #[cfg(feature = "ghost_nodes")]
+    changes.removed_ghosts.clear();
+    dirty.clear();
+    dirty.extend(changes.dirty.iter());
+    dirty.extend(changes.removed_fixed.read());
+    dirty.extend(changes.removed_override.read());
+    dirty.extend(changes.removed_clip.read());
+    let mut query = nodes.p1();
+    if hierarchy {
+        child_clips.clear();
+        for root in root_nodes.iter() {
+            update_clipping(
+                &mut commands,
+                &ui_children,
+                &mut query,
+                root,
+                None,
+                &mut child_clips,
+            );
+        }
+    } else {
+        for &entity in dirty.iter() {
+            if !child_clips.contains_key(&entity) {
+                continue;
+            }
+            let inherited = ui_children
+                .get_parent(entity)
+                .and_then(|parent| child_clips.get(&parent))
+                .cloned()
+                .flatten();
+            update_clipping(
+                &mut commands,
+                &ui_children,
+                &mut query,
+                entity,
+                inherited,
+                &mut child_clips,
+            );
+        }
     }
 }
 
@@ -47,6 +120,7 @@ fn update_clipping(
     )>,
     entity: Entity,
     mut maybe_inherited_clip: Option<CalculatedClip>,
+    child_clips: &mut EntityHashMap<Option<CalculatedClip>>,
 ) {
     let Ok((
         node,
@@ -105,6 +179,10 @@ fn update_clipping(
         Some(CalculatedClip::FullyClipped)
     };
 
+    if child_clips.get(&entity) == Some(&children_clip) {
+        return;
+    }
+    child_clips.insert(entity, children_clip.clone());
     for child in ui_children.iter_ui_children(entity) {
         update_clipping(
             commands,
@@ -112,6 +190,7 @@ fn update_clipping(
             node_query,
             child,
             children_clip.clone(),
+            child_clips,
         );
     }
 }

@@ -1,18 +1,18 @@
 #[cfg(feature = "ghost_nodes")]
 use crate::experimental::GhostNode;
 use crate::{
-    experimental::{UiChildren, UiRootNodes},
-    ui_transform::{UiGlobalTransform, UiTransform},
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, FixedNode, IgnoreScroll,
     LayoutConfig, Node, Outline, OverflowAxis, ScrollPosition,
+    experimental::{UiChildren, UiRootNodes},
+    ui_transform::{UiGlobalTransform, UiTransform},
 };
 use bevy_ecs::{
     change_detection::{DetectChanges, DetectChangesMut},
     entity::{Entity, EntityHashSet},
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
-    query::{Added, Has, With},
-    system::{Query, Res, ResMut},
+    query::{Added, Changed, Has, Or, QueryData, With},
+    system::{ParamSet, Query, Res, ResMut, SystemParam},
     world::Ref,
 };
 
@@ -20,7 +20,7 @@ use bevy_math::{Affine2, Vec2};
 use bevy_sprite::BorderRect;
 use ui_surface::UiSurface;
 
-use bevy_text::{ComputedTextBlock, EmSize, FontCx, RemSize, TextFont, DEFAULT_REM_SIZE_PX};
+use bevy_text::{ComputedTextBlock, DEFAULT_REM_SIZE_PX, EmSize, FontCx, RemSize, TextFont};
 
 use bevy_log::warn;
 
@@ -100,32 +100,83 @@ pub fn sync_font_size_to_em_size(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ParentGeometry {
+    root: Entity,
+    use_rounding: bool,
+    target_size: Vec2,
+    transform: Affine2,
+    inverse_scale: f32,
+    size: Vec2,
+    scroll: Vec2,
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub struct LayoutStyle {
+    entity: Entity,
+    node: Ref<'static, Node>,
+    em: Ref<'static, EmSize>,
+    content: &'static mut ContentSize,
+    target: Ref<'static, ComputedUiRenderTargetInfo>,
+}
+type ChangedStyle = Or<(
+    Changed<Node>,
+    Changed<EmSize>,
+    Changed<ContentSize>,
+    Changed<ComputedUiRenderTargetInfo>,
+)>;
+
+#[derive(SystemParam)]
+pub struct LayoutChanges<'w, 's> {
+    hierarchy: Query<'w, 's, (), Or<(Changed<ChildOf>, Changed<Children>)>>,
+    geometry: Query<
+        'w,
+        's,
+        Entity,
+        (
+            With<Node>,
+            Or<(
+                Changed<UiTransform>,
+                Changed<LayoutConfig>,
+                Changed<Outline>,
+                Changed<ScrollPosition>,
+                Changed<IgnoreScroll>,
+                Changed<ComputedNode>,
+                Changed<UiGlobalTransform>,
+            )>,
+        ),
+    >,
+    detached: RemovedComponents<'w, 's, ChildOf>,
+    config: RemovedComponents<'w, 's, LayoutConfig>,
+    outlines: RemovedComponents<'w, 's, Outline>,
+    scroll: RemovedComponents<'w, 's, ScrollPosition>,
+    ignore_scroll: RemovedComponents<'w, 's, IgnoreScroll>,
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
     fixed_nodes_query: Query<Entity, (With<FixedNode>, With<ChildOf>)>,
     ui_children: UiChildren,
-    mut node_query: Query<(
-        Entity,
-        Ref<Node>,
-        Ref<EmSize>,
-        &mut ContentSize,
-        Ref<ComputedUiRenderTargetInfo>,
-    )>,
+    mut styles: ParamSet<(Query<LayoutStyle>, Query<LayoutStyle, ChangedStyle>)>,
     added_node_query: Query<(), Added<Node>>,
     added_fixed_node_query: Query<Entity, Added<FixedNode>>,
-    mut node_update_query: Query<(
-        &mut ComputedNode,
-        &UiTransform,
-        &mut UiGlobalTransform,
-        &Node,
-        &EmSize,
-        Option<&LayoutConfig>,
-        Option<&Outline>,
-        Option<&ScrollPosition>,
-        Option<&IgnoreScroll>,
-        Has<FixedNode>,
+    mut geometry: ParamSet<(
+        LayoutChanges,
+        Query<(
+            &mut ComputedNode,
+            &UiTransform,
+            &mut UiGlobalTransform,
+            &Node,
+            &EmSize,
+            Option<&LayoutConfig>,
+            Option<&Outline>,
+            Option<&ScrollPosition>,
+            Option<&IgnoreScroll>,
+            Has<FixedNode>,
+        )>,
     )>,
     mut buffer_query: Query<&mut ComputedTextBlock>,
     mut font_system: ResMut<FontCx>,
@@ -144,30 +195,79 @@ pub fn ui_layout_system(
 ) {
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
+    let mut layout_changed = ui_surface.is_changed() || rem_size_changed;
+    let mut changes = geometry.p0();
+    let hierarchy_changed = !changes.hierarchy.is_empty()
+        || !changes.detached.is_empty()
+        || !added_node_query.is_empty()
+        || !removed_nodes.is_empty()
+        || !removed_children.is_empty()
+        || !added_fixed_node_query.is_empty()
+        || !removed_fixed_nodes.is_empty();
+    #[cfg(feature = "ghost_nodes")]
+    let hierarchy_changed =
+        hierarchy_changed || !added_ghost_node_query.is_empty() || !removed_ghost_nodes.is_empty();
+    let removed_geometry = !changes.config.is_empty()
+        || !changes.outlines.is_empty()
+        || !changes.scroll.is_empty()
+        || !changes.ignore_scroll.is_empty();
+    let mut dirty_geometry = core::mem::take(&mut ui_surface.dirty_geometry);
+    dirty_geometry.clear();
+    dirty_geometry.extend(changes.geometry.iter());
+    changes.detached.clear();
+    changes.config.clear();
+    changes.outlines.clear();
+    changes.scroll.clear();
+    changes.ignore_scroll.clear();
 
-    // Sync Node and ContentSize to Taffy for all nodes
-    node_query.iter_mut().for_each(
-        |(entity, node, em_size, mut content_size, computed_target)| {
-            if computed_target.is_changed()
-                || node.is_changed()
-                || content_size.is_changed()
-                || rem_size_changed
-                || em_size.is_changed()
-            {
-                let layout_context = LayoutContext::new(
-                    computed_target.scale_factor,
-                    computed_target.physical_size.as_vec2(),
-                    *em_size,
+    let mut upsert = |mut style: LayoutStyleItem| {
+        dirty_geometry.push(style.entity);
+        layout_changed |=
+            style.target.is_changed() || style.content.is_changed() || style.em.is_changed();
+        let context = LayoutContext::new(
+            style.target.scale_factor,
+            style.target.physical_size.as_vec2(),
+            *style.em,
+            *rem_size,
+        );
+        if style.content.is_changed() && style.content.measure.is_none() {
+            ui_surface.try_remove_node_context(style.entity);
+        }
+        let measure = style.content.bypass_change_detection().measure.take();
+        layout_changed |= ui_surface.upsert_node(&context, style.entity, &style.node, measure);
+    };
+    if rem_size_changed {
+        styles.p0().iter_mut().for_each(&mut upsert);
+    } else {
+        styles.p1().iter_mut().for_each(&mut upsert);
+    }
+    if !layout_changed && !hierarchy_changed && !removed_geometry {
+        let mut nodes = geometry.p1();
+        for entity in dirty_geometry.iter().copied() {
+            if let Some(parent) = ui_surface.parent_geometry.get(&entity).copied() {
+                update_uinode_geometry_recursive(
+                    parent.root,
+                    entity,
+                    &mut ui_surface,
+                    parent.use_rounding,
+                    parent.target_size,
+                    parent.transform,
+                    &mut nodes,
+                    &ui_children,
+                    parent.inverse_scale,
+                    parent.size,
+                    parent.scroll,
                     *rem_size,
                 );
-                if content_size.is_changed() && content_size.measure.is_none() {
-                    ui_surface.try_remove_node_context(entity);
-                }
-                let measure = content_size.bypass_change_detection().measure.take();
-                ui_surface.upsert_node(&layout_context, entity, &node, measure);
             }
-        },
-    );
+        }
+        ui_surface.dirty_geometry = dirty_geometry;
+        return;
+    }
+    ui_surface.dirty_geometry = dirty_geometry;
+    if hierarchy_changed {
+        ui_surface.parent_geometry.clear();
+    }
 
     // update and remove children
     #[cfg(not(feature = "ghost_nodes"))]
@@ -201,6 +301,7 @@ pub fn ui_layout_system(
     }
 
     // clean up removed nodes after syncing children to avoid potential panic (invalid SlotMap key used)
+    let node_query = styles.p0();
     ui_surface.remove_entities(
         removed_nodes
             .read()
@@ -255,20 +356,23 @@ pub fn ui_layout_system(
             }
         }
 
-        update_children_recursively(
-            &mut ui_surface,
-            &ui_children,
-            &added_node_query,
-            &fixed_nodes_query,
-            &fixed_node_changes,
-            ui_root_entity,
-        );
+        if hierarchy_changed {
+            update_children_recursively(
+                &mut ui_surface,
+                &ui_children,
+                &added_node_query,
+                &fixed_nodes_query,
+                &fixed_node_changes,
+                ui_root_entity,
+            );
+        }
 
-        let Ok((_, _, _, _, computed_target)) = node_query.get(ui_root_entity) else {
+        let Ok(root_style) = node_query.get(ui_root_entity) else {
             warn!("UI root {ui_root_entity} not found");
             continue;
         };
 
+        let computed_target = root_style.target;
         ui_surface.compute_layout(
             ui_root_entity,
             computed_target.physical_size,
@@ -283,7 +387,7 @@ pub fn ui_layout_system(
             true,
             computed_target.physical_size().as_vec2(),
             Affine2::IDENTITY,
-            &mut node_update_query,
+            &mut geometry.p1(),
             &ui_children,
             computed_target.scale_factor.recip(),
             Vec2::ZERO,
@@ -335,6 +439,18 @@ pub fn ui_layout_system(
                 return;
             }
 
+            ui_surface.parent_geometry.insert(
+                entity,
+                ParentGeometry {
+                    root,
+                    use_rounding: inherited_use_rounding,
+                    target_size,
+                    transform: inherited_transform,
+                    inverse_scale: inverse_target_scale_factor,
+                    size: parent_size,
+                    scroll: parent_scroll_position,
+                },
+            );
             let use_rounding = maybe_layout_config
                 .map(|layout_config| layout_config.use_rounding)
                 .unwrap_or(inherited_use_rounding);
@@ -525,11 +641,11 @@ pub fn ui_layout_system(
 mod tests {
     use crate::sync_font_size_to_em_size;
     use crate::{
+        ContentSize, LayoutContext,
         layout::{clipping::update_clipping_system, ui_surface::UiSurface},
         prelude::*,
         ui_layout_system,
         update::propagate_ui_target_cameras,
-        ContentSize, LayoutContext,
     };
     use bevy_app::{App, HierarchyPropagatePlugin, PostUpdate, PropagateSet, TaskPoolPlugin};
     use bevy_camera::{Camera, Camera2d, ComputedCameraValues, RenderTargetInfo, Viewport};
@@ -784,24 +900,30 @@ mod tests {
             let child_node = child_node_map[child_entity];
             assert_eq!(ui_surface.entity_to_taffy[child_entity], child_node);
             assert_eq!(ui_surface.parent(*child_entity), Some(ui_parent_node.id));
-            assert!(ui_surface
-                .taffy
-                .children(ui_parent_node.id)
-                .unwrap()
-                .contains(&child_node.id));
+            assert!(
+                ui_surface
+                    .taffy
+                    .children(ui_parent_node.id)
+                    .unwrap()
+                    .contains(&child_node.id)
+            );
         }
 
         // the nodes of the deleted children should have been removed from the layout tree
         for deleted_child_entity in &deleted_children {
-            assert!(!ui_surface
-                .entity_to_taffy
-                .contains_key(deleted_child_entity));
+            assert!(
+                !ui_surface
+                    .entity_to_taffy
+                    .contains_key(deleted_child_entity)
+            );
             let deleted_child_node = child_node_map[deleted_child_entity];
-            assert!(!ui_surface
-                .taffy
-                .children(ui_parent_node.id)
-                .unwrap()
-                .contains(&deleted_child_node.id));
+            assert!(
+                !ui_surface
+                    .taffy
+                    .children(ui_parent_node.id)
+                    .unwrap()
+                    .contains(&deleted_child_node.id)
+            );
         }
 
         // despawn the parent entity and its descendants
@@ -967,7 +1089,10 @@ mod tests {
         let Some((_rect, is_overlapping)) = overlap_check else {
             unreachable!("test not setup properly");
         };
-        assert!(is_overlapping, "root ui nodes are expected to behave like they have absolute position and be independent from each other");
+        assert!(
+            is_overlapping,
+            "root ui nodes are expected to behave like they have absolute position and be independent from each other"
+        );
     }
 
     #[test]
@@ -1112,7 +1237,9 @@ mod tests {
         let world = app.world();
         let current_taffy_node_count = get_taffy_node_count(world);
         if current_taffy_node_count > expected_max_taffy_node_count {
-            panic!("extra taffy nodes detected: current: {current_taffy_node_count} max expected: {expected_max_taffy_node_count}");
+            panic!(
+                "extra taffy nodes detected: current: {current_taffy_node_count} max expected: {expected_max_taffy_node_count}"
+            );
         }
     }
 
@@ -1517,10 +1644,12 @@ mod tests {
                 .len(),
             1
         );
-        assert!(world
-            .resource_mut::<UiSurface>()
-            .root_entity_to_viewport_node
-            .contains_key(&ui_root_entity_1));
+        assert!(
+            world
+                .resource_mut::<UiSurface>()
+                .root_entity_to_viewport_node
+                .contains_key(&ui_root_entity_1)
+        );
     }
 
     #[test]
@@ -1810,12 +1939,14 @@ mod tests {
         app.update();
 
         let world = app.world_mut();
-        assert!(world
-            .entity(ui_root)
-            .get::<ComputedNode>()
-            .unwrap()
-            .size()
-            .abs_diff_eq(Vec2::ZERO, 1e-5));
+        assert!(
+            world
+                .entity(ui_root)
+                .get::<ComputedNode>()
+                .unwrap()
+                .size()
+                .abs_diff_eq(Vec2::ZERO, 1e-5)
+        );
     }
 
     #[test]
@@ -2639,18 +2770,22 @@ mod tests {
         app.update();
 
         let world = app.world_mut();
-        assert!(world
-            .entity(ui_root)
-            .get::<ComputedNode>()
-            .unwrap()
-            .size()
-            .abs_diff_eq(Vec2::new(200., 150.), 1e-5));
-        assert!(world
-            .entity(child)
-            .get::<ComputedNode>()
-            .unwrap()
-            .size()
-            .abs_diff_eq(Vec2::new(75., 40.), 1e-5));
+        assert!(
+            world
+                .entity(ui_root)
+                .get::<ComputedNode>()
+                .unwrap()
+                .size()
+                .abs_diff_eq(Vec2::new(200., 150.), 1e-5)
+        );
+        assert!(
+            world
+                .entity(child)
+                .get::<ComputedNode>()
+                .unwrap()
+                .size()
+                .abs_diff_eq(Vec2::new(75., 40.), 1e-5)
+        );
     }
 
     #[cfg(feature = "ghost_nodes")]
@@ -2914,24 +3049,26 @@ mod tests {
 
             app.update();
 
-            assert!(app
-                .world()
-                .entity(root)
-                .get::<ComputedNode>()
-                .unwrap()
-                .size()
-                .abs_diff_eq(Vec2::ZERO, 1e-5));
+            assert!(
+                app.world()
+                    .entity(root)
+                    .get::<ComputedNode>()
+                    .unwrap()
+                    .size()
+                    .abs_diff_eq(Vec2::ZERO, 1e-5)
+            );
             app.world_mut().entity_mut(ghost).insert(GhostNode);
 
             app.update();
 
-            assert!(app
-                .world()
-                .entity(root)
-                .get::<ComputedNode>()
-                .unwrap()
-                .size()
-                .abs_diff_eq(Vec2::new(50., 30.), 1e-5));
+            assert!(
+                app.world()
+                    .entity(root)
+                    .get::<ComputedNode>()
+                    .unwrap()
+                    .size()
+                    .abs_diff_eq(Vec2::new(50., 30.), 1e-5)
+            );
         }
     }
 }
