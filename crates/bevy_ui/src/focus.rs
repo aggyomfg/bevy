@@ -6,7 +6,7 @@ use bevy_ecs::{
     change_detection::DetectChangesMut,
     entity::{ContainsEntity, Entity, EntityHashMap},
     prelude::{Component, With},
-    query::QueryData,
+    query::{Or, QueryData},
     reflect::ReflectComponent,
     system::{Local, Query, Res},
 };
@@ -174,7 +174,12 @@ pub fn ui_focus_system(
     touches_input: Res<Touches>,
     ui_stack: Res<UiStack>,
     mut node_query: Query<NodeQuery>,
+    observers: Query<(), Or<(With<DeprecatedInteraction>, With<RelativeCursorPosition>)>>,
 ) {
+    if observers.is_empty() {
+        state.entities_to_reset.clear();
+        return;
+    }
     let primary_window = primary_window.iter().next();
 
     // reset entities that were both clicked and released in the last frame
