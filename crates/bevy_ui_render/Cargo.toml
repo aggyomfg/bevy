@@ -36,7 +36,7 @@ bevy_platform = { version = "0.20.1", default-features = false, features = [
 ] }
 bevy_ui = { version = "0.20.1" }
 bevy_text = { version = "0.20.1" }
-bevy_a11y = { path = "../bevy_a11y", version = "0.20.1" }
+bevy_a11y = { version = "0.20.1" }
 
 # other
 bytemuck = { version = "1.5", features = ["derive"] }
