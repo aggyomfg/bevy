@@ -1102,7 +1102,13 @@ where
             .max(offset_allocator::ext::min_allocator_size(data_slot_count));
 
         let mut new_slab = GeneralSlab {
-            allocator: Allocator::new(max_slab_slot_capacity),
+            // The offset allocator preallocates all its metadata. Smaller tables
+            // keep sparse Android layouts cheap. A full table spills to a new slab.
+            allocator: if cfg!(target_os = "android") {
+                Allocator::with_max_allocs(max_slab_slot_capacity, 4096)
+            } else {
+                Allocator::new(max_slab_slot_capacity)
+            },
             buffer: None,
             resident_allocations: HashMap::default(),
             pending_allocations: HashMap::default(),
