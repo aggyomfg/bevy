@@ -163,12 +163,17 @@ pub fn add_glyph_to_atlas(
             .size
             .height
             .max(glyph_texture.width());
-        // Returns the smallest power-of-two atlas size that fits the glyph and its
-        // required padding, with a minimum size of 512 pixels.
+        // Each face and size retains a CPU copy. Start small on Android and use
+        // larger overflow pages for character sets that need them.
+        let minimum = if cfg!(target_os = "android") && font_atlases.is_empty() {
+            256
+        } else {
+            512
+        };
         let containing = glyph_max_size
             .saturating_add(GLYPH_ATLAS_PADDING * 2)
             .next_power_of_two()
-            .max(512);
+            .max(minimum);
 
         let mut new_atlas = FontAtlas::new(textures, UVec2::splat(containing), font_smoothing);
 
