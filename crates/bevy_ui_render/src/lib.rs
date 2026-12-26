@@ -12,6 +12,7 @@ pub mod clipping;
 mod gradient;
 mod image;
 pub use image::ImageNodeAssetChangedSystems;
+mod glyph_batch;
 mod pipeline;
 pub mod render_pass;
 mod text;
@@ -1491,8 +1492,6 @@ pub fn extract_text_sections(
     let extracted_uinodes = extracted_uinodes.into_inner();
     let mut camera_mapper = camera_map.get_mapper();
 
-    let mut glyphs = vec![];
-
     for (
         entity,
         uinode,
@@ -1536,75 +1535,72 @@ pub fn extract_text_sections(
 
         let mut current_section_index = 0;
 
-        for (
-            i,
-            PositionedGlyph {
-                position,
-                atlas_info,
-                section_index,
-                ..
+        let viewport = editable_text.map(|text| {
+            Rect::from_corners(
+                text.viewport.offset,
+                text.viewport.offset + uinode.content_box().size(),
+            )
+        });
+        let batches = glyph_batch::GlyphBatch::extract(
+            &text_layout_info.glyphs,
+            viewport,
+            |_, _| true,
+            |PositionedGlyph {
+                 position,
+                 atlas_info,
+                 section_index,
+                 ..
+             }| {
+                if current_section_index != *section_index
+                    && let Some(section_entity) = computed_block
+                        .entities()
+                        .get(*section_index as usize)
+                        .map(|t| t.entity)
+                {
+                    color = text_styles
+                        .get(section_entity)
+                        .map(|text_color| LinearRgba::from(text_color.0))
+                        .unwrap_or_default();
+                    current_section_index = *section_index;
+                }
+
+                if !atlas_info.is_alpha_mask {
+                    LinearRgba::WHITE
+                } else if let Some(selected_text_color) = selected_text_color
+                    && text_layout_info
+                        .selection_rects
+                        .iter()
+                        .any(|selection_rect| {
+                            let glyph_rect =
+                                Rect::from_center_size(*position, atlas_info.rect.size());
+                            selection_rect.contains(glyph_rect.min)
+                                && selection_rect.contains(glyph_rect.max)
+                        })
+                {
+                    selected_text_color
+                } else {
+                    color
+                }
             },
-        ) in text_layout_info.glyphs.iter().enumerate()
-        {
-            if current_section_index != *section_index
-                && let Some(section_entity) = computed_block
-                    .entities()
-                    .get(*section_index as usize)
-                    .map(|t| t.entity)
-            {
-                color = text_styles
-                    .get(section_entity)
-                    .map(|text_color| LinearRgba::from(text_color.0))
-                    .unwrap_or_default();
-                current_section_index = *section_index;
-            }
-
-            let color = if !atlas_info.is_alpha_mask {
-                LinearRgba::WHITE
-            } else if let Some(selected_text_color) = selected_text_color
-                && text_layout_info
-                    .selection_rects
-                    .iter()
-                    .any(|selection_rect| {
-                        let glyph_rect = Rect::from_center_size(*position, atlas_info.rect.size());
-                        selection_rect.contains(glyph_rect.min)
-                            && selection_rect.contains(glyph_rect.max)
-                    })
-            {
-                selected_text_color
-            } else {
-                color
-            };
-
-            glyphs.push(ExtractedGlyph {
-                color,
-                translation: *position,
-                rect: atlas_info.rect,
-            });
-
-            if text_layout_info
-                .glyphs
-                .get(i + 1)
-                .is_none_or(|info| info.atlas_info.texture != atlas_info.texture)
-            {
-                extracted_uinodes
-                    .uinodes
-                    .entry(entity.into())
-                    .or_insert_with(|| (extracted_camera_entity, Default::default()))
-                    .1
-                    .insert(
-                        commands.spawn_empty().id(),
-                        ExtractedUiNode {
-                            z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
-                            image: atlas_info.texture,
-                            clip: clip.clone(),
-                            item: ExtractedUiItem::Glyphs {
-                                glyphs: mem::take(&mut glyphs),
-                            },
-                            transform,
+        );
+        for batch in batches {
+            extracted_uinodes
+                .uinodes
+                .entry(entity.into())
+                .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                .1
+                .insert(
+                    commands.spawn_empty().id(),
+                    ExtractedUiNode {
+                        z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
+                        image: batch.image,
+                        clip: clip.clone(),
+                        item: ExtractedUiItem::Glyphs {
+                            glyphs: batch.glyphs,
                         },
-                    );
-            }
+                        transform,
+                    },
+                );
         }
     }
 }
@@ -1632,8 +1628,6 @@ pub fn extract_text_shadows(
 ) {
     let extracted_uinodes = extracted_uinodes.into_inner();
     let mut camera_mapper = camera_map.get_mapper();
-
-    let mut glyphs = vec![];
 
     for (
         entity,
@@ -1669,44 +1663,34 @@ pub fn extract_text_shadows(
 
         let clip = calculate_text_scroll_clip(editable_text, maybe_clip, uinode, global_transform);
 
-        for (
-            i,
-            PositionedGlyph {
-                position,
-                atlas_info,
-                section_index,
-                ..
-            },
-        ) in text_layout_info.glyphs.iter().enumerate()
-        {
-            glyphs.push(ExtractedGlyph {
-                color: shadow.color.into(),
-                translation: *position,
-                rect: atlas_info.rect,
-            });
-
-            if text_layout_info.glyphs.get(i + 1).is_none_or(|info| {
-                info.section_index != *section_index
-                    || info.atlas_info.texture != atlas_info.texture
-            }) {
-                extracted_uinodes
-                    .uinodes
-                    .entry(entity.into())
-                    .or_insert_with(|| (extracted_camera_entity, Default::default()))
-                    .1
-                    .insert(
-                        commands.spawn_empty().id(),
-                        ExtractedUiNode {
-                            transform: node_transform,
-                            z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
-                            image: atlas_info.texture,
-                            clip: clip.clone(),
-                            item: ExtractedUiItem::Glyphs {
-                                glyphs: mem::take(&mut glyphs),
-                            },
+        let viewport = editable_text.map(|text| {
+            let min = text.viewport.offset - shadow.offset / uinode.inverse_scale_factor();
+            Rect::from_corners(min, min + uinode.content_box().size())
+        });
+        let batches = glyph_batch::GlyphBatch::extract(
+            &text_layout_info.glyphs,
+            viewport,
+            |a, b| a.section_index == b.section_index,
+            |_| shadow.color.into(),
+        );
+        for batch in batches {
+            extracted_uinodes
+                .uinodes
+                .entry(entity.into())
+                .or_insert_with(|| (extracted_camera_entity, Default::default()))
+                .1
+                .insert(
+                    commands.spawn_empty().id(),
+                    ExtractedUiNode {
+                        transform: node_transform,
+                        z_order: stack_index.0 as f32 + stack_z_offsets::TEXT,
+                        image: batch.image,
+                        clip: clip.clone(),
+                        item: ExtractedUiItem::Glyphs {
+                            glyphs: batch.glyphs,
                         },
-                    );
-            }
+                    },
+                );
         }
 
         for run in text_layout_info.run_geometry.iter() {
