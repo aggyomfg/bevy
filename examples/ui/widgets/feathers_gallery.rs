@@ -1251,8 +1251,6 @@ fn show_tab_panel(
     }
 }
 
-/// Spawns the child rows of the "Assets" row the first time it is expanded.
-
 fn update_colors(
     states: Res<DemoWidgetStates>,
     mut sliders: Query<(Entity, &ColorSlider, &mut SliderBaseColor)>,
